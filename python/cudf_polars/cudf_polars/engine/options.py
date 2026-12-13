@@ -25,6 +25,7 @@ from cudf_polars.utils.config import (
     MaxConcurrentIOTasks,
     MemoryResourceConfig,
     Unspecified,
+    rescan_threshold_converter,
 )
 
 if TYPE_CHECKING:
@@ -46,6 +47,10 @@ __all__: list[str] = [
 
 def _parse_remote_io_backend(value: str) -> kvikio.RemoteIOBackend:
     return kvikio.RemoteIOBackend[value.upper()]
+
+
+# Fields where an explicit ``None`` is a value and not "unspecified".
+_NONE_IS_A_VALUE = frozenset({"rescan_threshold"})
 
 
 def _opt(
@@ -324,6 +329,16 @@ class StreamingOptions:
         Env: ``CUDF_POLARS__EXECUTOR__BROADCAST_LIMIT``.
         Default: ``"auto"``.
         Category: executor.
+    rescan_threshold
+        Read a file source once per use, instead of once in total, when its
+        estimated size per GPU is at least this threshold, a percentage of GPU
+        memory (e.g. ``"25%"``) or a byte size (e.g. ``"12GiB"``). This applies
+        to a query that uses a source twice, aggregates one use and joins the
+        result with the other use, as in TPC-H Q18. ``None`` always reads a
+        source once, also in :meth:`from_dict`.
+        Env: ``CUDF_POLARS__EXECUTOR__RESCAN_THRESHOLD``.
+        Default: ``"25%"``.
+        Category: executor.
     target_partition_size
         Target IO partition size (bytes). ``0`` = auto.
         Env: ``CUDF_POLARS__EXECUTOR__TARGET_PARTITION_SIZE``.
@@ -487,6 +502,11 @@ class StreamingOptions:
     broadcast_limit: int | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__BROADCAST_LIMIT", int
     )
+    rescan_threshold: str | int | Unspecified | None = _opt(
+        "executor",
+        "CUDF_POLARS__EXECUTOR__RESCAN_THRESHOLD",
+        rescan_threshold_converter,
+    )
     target_partition_size: int | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__TARGET_PARTITION_SIZE", int
     )
@@ -590,7 +610,8 @@ class StreamingOptions:
         Build a :class:`StreamingOptions` from a plain dictionary.
 
         Keys must be field names of :class:`StreamingOptions`. Values of ``None``
-        and missing keys both leave the corresponding field at :data:`UNSPECIFIED`.
+        and missing keys both leave the corresponding field at :data:`UNSPECIFIED`,
+        except for ``rescan_threshold``, where ``None`` disables the option.
 
         Parameters
         ----------
@@ -611,7 +632,12 @@ class StreamingOptions:
         >>> StreamingOptions.from_dict({})  # all fields UNSPECIFIED
         StreamingOptions(...)
         """
-        return cls(**{k: (UNSPECIFIED if v is None else v) for k, v in data.items()})
+        return cls(
+            **{
+                k: (UNSPECIFIED if v is None and k not in _NONE_IS_A_VALUE else v)
+                for k, v in data.items()
+            }
+        )
 
     @classmethod
     def _from_argparse(cls, args: argparse.Namespace) -> StreamingOptions:
@@ -935,6 +961,20 @@ class StreamingOptions:
             help=textwrap.dedent("""\
                 Maximum byte size for broadcast joins. 0 = auto.
                 Env: CUDF_POLARS__EXECUTOR__BROADCAST_LIMIT."""),
+        )
+        g.add_argument(
+            "--rescan-threshold",
+            dest="rescan_threshold",
+            default=None,
+            type=str,
+            help=textwrap.dedent("""\
+                Read a file source once per use, instead of once in total, when
+                its estimated size per GPU is at least this threshold, a
+                percentage of GPU memory (e.g. "25%%") or a byte size (e.g.
+                "12GiB"). Applies to a source that one use aggregates and
+                another joins with the result, as in TPC-H Q18.
+                Env: CUDF_POLARS__EXECUTOR__RESCAN_THRESHOLD (none disables).
+                Built-in default: "25%%"."""),
         )
         g.add_argument(
             "--target-partition-size",

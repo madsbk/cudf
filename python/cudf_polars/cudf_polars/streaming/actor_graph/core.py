@@ -13,6 +13,8 @@ from rapidsmpf.streaming.core.leaf_actor import pull_from_channel
 
 from cudf_polars.dsl.ir import (
     AsofJoin,
+    Distinct,
+    GroupBy,
     Join,
     Union,
 )
@@ -24,9 +26,10 @@ from cudf_polars.streaming.actor_graph.nodes import (
 )
 from cudf_polars.streaming.filter_hint import PushdownFilterHint
 from cudf_polars.streaming.hint_sorted import HintSorted
+from cudf_polars.streaming.io import StreamingScan
 from cudf_polars.streaming.over import Over
 from cudf_polars.streaming.partitioning_requests import collect_partitioning_requests
-from cudf_polars.utils.config import SPMDContext
+from cudf_polars.utils.config import SPMDContext, parse_rescan_threshold
 
 if TYPE_CHECKING:
     from collections.abc import MutableMapping
@@ -143,10 +146,82 @@ def evaluate_logical_plan(
     return result, metadata_collector
 
 
+def _feeds_blocking_op(node: IR, parents: dict[IR, list[IR]]) -> bool:
+    """
+    Whether a consumer of ``node`` consumes all of its output before producing any.
+
+    Walks up each consumer chain while every node on it has one child and one
+    consumer, and returns ``True`` when it reaches a ``GroupBy`` or ``Distinct``.
+
+    Parameters
+    ----------
+    node
+        The IR node.
+    parents
+        The consumers of each IR node.
+
+    Returns
+    -------
+    Whether some consumer chain of ``node`` reaches a group-by or distinct.
+    """
+    for consumer in parents.get(node, ()):
+        current = consumer
+        while True:
+            if isinstance(current, (GroupBy, Distinct)):
+                return True
+            consumers = parents.get(current, ())
+            if len(current.children) != 1 or len(consumers) != 1:
+                break
+            current = consumers[0]
+    return False
+
+
+def _rescan(
+    node: IR,
+    partition_info: MutableMapping[IR, PartitionInfo],
+    executor: StreamingExecutor,
+    nranks: int,
+) -> bool:
+    """
+    Whether each consumer of an unbounded-fanout scan reads the source itself.
+
+    Parameters
+    ----------
+    node
+        A scan with an unbounded fanout and a consumer that feeds a group-by or
+        distinct.
+    partition_info
+        Partition information for each IR node.
+    executor
+        The streaming executor options.
+    nranks
+        The number of ranks.
+
+    Returns
+    -------
+    Whether the estimated scan output per rank is at least
+    ``executor.rescan_threshold``, where a percentage is of the minimum device
+    size. ``False`` when the scan has no size estimate.
+    """
+    if executor.rescan_threshold is None:
+        return False
+    threshold = parse_rescan_threshold(
+        executor.rescan_threshold, executor.min_device_size
+    )
+    info = partition_info[node]
+    chunk_bytes = info.io_plan.estimated_chunk_bytes if info.io_plan else None
+    if threshold is None or chunk_bytes is None:
+        return False
+    return info.count * chunk_bytes / nranks >= threshold
+
+
 def determine_fanout_nodes(
     ir: IR,
     partition_info: MutableMapping[IR, PartitionInfo],
     ir_dep_count: defaultdict[IR, int],
+    *,
+    executor: StreamingExecutor | None = None,
+    nranks: int = 1,
 ) -> dict[IR, FanoutInfo]:
     """
     Determine which IR nodes need fanout and what type.
@@ -159,13 +234,26 @@ def determine_fanout_nodes(
         Partition information for each IR node.
     ir_dep_count
         The number of IR dependencies for each IR node.
+    executor
+        The streaming executor options. When ``None``, no scan is rescanned.
+    nranks
+        The number of ranks.
 
     Returns
     -------
     Dictionary mapping IR nodes to FanoutInfo tuples where:
     - num_consumers: number of consumers
     - unbounded: whether the node needs unbounded fanout
+    - rescan: whether each consumer gets its own copy of the node
     Only includes nodes that need fanout (i.e., have multiple consumers).
+
+    Notes
+    -----
+    A ``StreamingScan`` is rescanned when its fanout is unbounded, a consumer
+    feeds a group-by or distinct (see ``_feeds_blocking_op``), and its estimated
+    output per rank is at least ``executor.rescan_threshold`` (see
+    ``_rescan``). The decision only depends on the IR graph and on
+    options that are identical on every rank.
     """
     # Collect roots first so a shared descendant is marked even if an earlier
     # branch visited it before discovering the need for unbounded fanout.
@@ -194,13 +282,27 @@ def determine_fanout_nodes(
 
     unbounded = set(traversal(unbounded_roots))
 
+    parents: dict[IR, list[IR]] = defaultdict(list)
+    if executor is not None:
+        for node in traversal([ir]):
+            for child in node.children:
+                parents[child].append(node)
+
     # Build result dictionary: only include nodes with multiple consumers
     fanout_nodes: dict[IR, FanoutInfo] = {}
     for node, count in ir_dep_count.items():
         if count > 1:
+            is_unbounded = node in unbounded
             fanout_nodes[node] = FanoutInfo(
                 num_consumers=count,
-                unbounded=node in unbounded,
+                unbounded=is_unbounded,
+                rescan=(
+                    executor is not None
+                    and is_unbounded
+                    and isinstance(node, StreamingScan)
+                    and _feeds_blocking_op(node, parents)
+                    and _rescan(node, partition_info, executor, nranks)
+                ),
             )
 
     return fanout_nodes
@@ -264,7 +366,13 @@ def generate_network(
             ir_dep_count[child] += 1
 
     # Determine which nodes need fanout
-    fanout_nodes = determine_fanout_nodes(ir, partition_info, ir_dep_count)
+    fanout_nodes = determine_fanout_nodes(
+        ir,
+        partition_info,
+        ir_dep_count,
+        executor=config_options.executor,
+        nranks=comm.nranks,
+    )
 
     # Collect partitioning requests any optimizations might consume them
     dynamic_planning = config_options.executor.dynamic_planning

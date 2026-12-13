@@ -39,6 +39,8 @@ class FanoutInfo(NamedTuple):
     """The number of consumers."""
     unbounded: bool
     """Whether the node needs unbounded fanout."""
+    rescan: bool = False
+    """Whether each consumer gets its own copy of the node instead of a fanout."""
 
 
 class GenState(TypedDict):

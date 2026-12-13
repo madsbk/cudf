@@ -45,6 +45,7 @@ from cudf_polars.streaming.hint_sorted import HintSorted
 from cudf_polars.streaming.io import _clear_source_info_cache
 from cudf_polars.streaming.plan_metadata import PlanMetadata
 from cudf_polars.streaming.repartition import Repartition
+from cudf_polars.streaming.rescan import narrow_rescanned_scans
 from cudf_polars.streaming.shuffle import Shuffle
 from cudf_polars.streaming.utils import (
     _contains_over,
@@ -155,7 +156,7 @@ def _lower_ir_graph_impl(
     *,
     rank: int = 0,
     nranks: int = 1,
-) -> tuple[LoweringInfo, LowerIRTransformer]:
+) -> tuple[LoweringInfo, LowerIRTransformer, dict[IR, IR]]:
     state: State = {
         "config_options": config_options,
         "stats": stats,
@@ -174,12 +175,19 @@ def _lower_ir_graph_impl(
     )
     mapper: LowerIRTransformer = CachingVisitor(lower_ir_node, state=state)
     lowered, partition_info = mapper(optimized)
-    return LoweringInfo(
-        optimized=optimized,
-        lowered=lowered,
-        partition_info=partition_info,
-        plan_metadata=plan_metadata,
-    ), mapper
+    lowered, partition_info, replaced = narrow_rescanned_scans(
+        lowered, partition_info, config_options.executor, nranks
+    )
+    return (
+        LoweringInfo(
+            optimized=optimized,
+            lowered=lowered,
+            partition_info=partition_info,
+            plan_metadata=plan_metadata,
+        ),
+        mapper,
+        replaced,
+    )
 
 
 def lower_ir_graph(
@@ -259,12 +267,12 @@ def lower_ir_graph_with_node_map(
         from the internal :class:`CachingVisitor` cache. Nodes inserted
         by lowering (e.g. ``Repartition``) will not appear as keys.
     """
-    result, mapper = _lower_ir_graph_impl(
+    result, mapper, replaced = _lower_ir_graph_impl(
         ir, config_options, stats, rank=rank, nranks=nranks
     )
     node_map: dict[str, list[str]] = {}
     for old_node, (new_node, _) in mapper.cache.items():  # type: ignore[attr-defined]
-        new_key = str(new_node.get_stable_id())
+        new_key = str(replaced.get(new_node, new_node).get_stable_id())
         old_key = str(old_node.get_stable_id())
         node_map.setdefault(new_key, []).append(old_key)
 

@@ -718,8 +718,10 @@ def generate_ir_sub_network_wrapper(
     """
     nodes, channels = generate_ir_sub_network(ir, rec)
 
-    # Check if this node needs fanout
-    if (fanout_info := rec.state["fanout_nodes"].get(ir)) is not None:
+    # Check if this node needs fanout. A rescanned node already has one output
+    # channel per consumer.
+    fanout_info = rec.state["fanout_nodes"].get(ir)
+    if fanout_info is not None and not fanout_info.rescan:
         count = fanout_info.num_consumers
         manager = ChannelManager(rec.state["context"], count=count)
         ir_context = ir_context_for_node(rec, ir)

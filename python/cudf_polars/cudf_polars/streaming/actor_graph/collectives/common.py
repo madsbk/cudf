@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import threading
+from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Literal
@@ -150,6 +151,13 @@ class ReserveOpIDs:
         self.collective_nodes: list[IR] = [
             node for node in traversal([ir]) if isinstance(node, collective_types)
         ]
+        # A scan may be read once per consumer (see `determine_fanout_nodes`),
+        # so it gets one ID per consumer.
+        self._num_consumers: defaultdict[IR, int] = defaultdict(int)
+        for node in traversal([ir]):
+            for child in node.children:
+                if isinstance(child, StreamingScan):
+                    self._num_consumers[child] += 1
         self.collective_id_map: dict[IR, list[int]] = {}
         self._pool: _CollectiveIDPool | None = None
 
@@ -206,6 +214,11 @@ class ReserveOpIDs:
                     self.collective_id_map[node] = [
                         pool.acquire_unsafe(),
                         pool.acquire_unsafe(),
+                    ]
+                elif isinstance(node, StreamingScan):
+                    self.collective_id_map[node] = [
+                        pool.acquire_unsafe()
+                        for _ in range(max(self._num_consumers[node], 1))
                     ]
                 else:
                     self.collective_id_map[node] = [pool.acquire_unsafe()]

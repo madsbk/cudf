@@ -804,32 +804,38 @@ def _(
         rec.state["max_concurrent_io_tasks"],
         ir.base_scan.paths,
     )
-    channels: dict[IR, ChannelManager] = {ir: ChannelManager(rec.state["context"])}
+    # A rescanned scan gets one scan actor per consumer, each with its own
+    # collective ID (see `ReserveOpIDs`), instead of a fanout.
+    fanout_info = rec.state["fanout_nodes"].get(ir)
+    copies = fanout_info.num_consumers if fanout_info and fanout_info.rescan else 1
+    channels: dict[IR, ChannelManager] = {
+        ir: ChannelManager(rec.state["context"], count=copies)
+    }
 
     assert partition_info.io_plan is not None, "Scan node must have a partition plan"
     plan: IOPartitionPlan = partition_info.io_plan
     dynamic_planning = executor.dynamic_planning
 
-    ch_out = channels[ir].reserve_input_slot()
-    nodes: dict[IR, list[Any]] = {}
-
-    nodes[ir] = [
-        scan_node(
-            rec.state["context"],
-            rec.state["comm"],
-            ir,
-            ir_context,
-            ch_out,
-            global_chunk_count=partition_info.count,
-            partitioning_requests=rec.state["partitioning_requests"].get(ir, ()),
-            collective_id=rec.state["collective_id_map"][ir][0],
-            infer_ordering=(dynamic_planning.infer_ordering),
-            num_producers=num_producers,
-            estimated_chunk_bytes=(
-                plan.estimated_chunk_bytes or executor.target_partition_size
-            ),
-        )
-    ]
+    nodes: dict[IR, list[Any]] = {
+        ir: [
+            scan_node(
+                rec.state["context"],
+                rec.state["comm"],
+                ir,
+                ir_context,
+                channels[ir].reserve_input_slot(),
+                global_chunk_count=partition_info.count,
+                partitioning_requests=rec.state["partitioning_requests"].get(ir, ()),
+                collective_id=rec.state["collective_id_map"][ir][i],
+                infer_ordering=(dynamic_planning.infer_ordering),
+                num_producers=num_producers,
+                estimated_chunk_bytes=(
+                    plan.estimated_chunk_bytes or executor.target_partition_size
+                ),
+            )
+            for i in range(copies)
+        ]
+    }
     return nodes, channels
 
 

@@ -26,6 +26,7 @@ import enum
 import functools
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
@@ -541,6 +542,58 @@ def _bool_converter(v: str) -> bool:
         return False
     else:
         raise ValueError(f"Invalid boolean value: '{v}'")
+
+
+def rescan_threshold_converter(v: str) -> str | None:
+    """Parse ``rescan_threshold`` from the environment, ``"none"`` (any case) is ``None``."""
+    if v.lower() == "none":
+        return None
+    return v
+
+
+def parse_rescan_threshold(value: str | int, device_size: int | None) -> int | None:
+    """
+    Return ``rescan_threshold`` in bytes.
+
+    Parameters
+    ----------
+    value
+        A percentage of device memory such as ``"25%"``, or a byte size such as
+        ``"12GiB"`` or ``12884901888``.
+    device_size
+        The device memory a percentage refers to.
+
+    Returns
+    -------
+    The threshold in bytes, or ``None`` for a percentage when ``device_size`` is
+    ``None``.
+
+    Raises
+    ------
+    ValueError
+        If ``value`` is neither a non-negative percentage nor a byte size.
+    """
+    from rapidsmpf.utils.string import parse_bytes
+
+    error = ValueError(
+        "rescan_threshold must be a percentage such as '25%' or a byte size "
+        f"such as '12GiB', got {value!r}"
+    )
+    if isinstance(value, str) and value.strip().endswith("%"):
+        try:
+            percent = float(value.strip()[:-1])
+        except ValueError:
+            raise error from None
+        if not (math.isfinite(percent) and percent >= 0):
+            raise error
+        return None if device_size is None else int(percent / 100 * device_size)
+    try:
+        nbytes = parse_bytes(value)
+    except ValueError:
+        raise error from None
+    if nbytes < 0:
+        raise error
+    return nbytes
 
 
 def _quent_context_converter(v: str) -> QuentConfig | None:
@@ -1124,6 +1177,18 @@ class StreamingExecutor:
     client_device_threshold
         Threshold for spilling data from device memory.
         Default is 50% of device memory on the client process.
+    rescan_threshold
+        Read a file source once per use, instead of once in total, when its
+        estimated size per GPU is at least this threshold. This applies to a
+        query that uses a source twice, aggregates one use (``group_by`` or
+        ``unique``) and joins the result with the other use, as in TPC-H Q18.
+        The threshold is a percentage of GPU memory (e.g. ``"25%"``) or a byte
+        size (e.g. ``"12GiB"``). ``None`` always reads a source once. Default
+        is ``"25%"``. This can be set via
+
+        - ``executor_options`` passed to ``polars.GPUEngine``
+        - the ``CUDF_POLARS__EXECUTOR__RESCAN_THRESHOLD`` environment
+          variable (``none`` disables it)
     sink_to_directory
         Whether multi-partition sink operations write to a directory rather
         than a single file. For the spmd, ray, and dask clusters this is
@@ -1290,6 +1355,13 @@ class StreamingExecutor:
             f"{_env_prefix}__CLIENT_DEVICE_THRESHOLD", float, default=0.5
         )
     )
+    rescan_threshold: str | int | None = dataclasses.field(
+        default_factory=_make_default_factory(
+            f"{_env_prefix}__RESCAN_THRESHOLD",
+            rescan_threshold_converter,
+            default="25%",
+        )
+    )
     sink_to_directory: bool | None = dataclasses.field(
         default_factory=_make_default_factory(
             f"{_env_prefix}__SINK_TO_DIRECTORY", _bool_converter, default=None
@@ -1444,6 +1516,12 @@ class StreamingExecutor:
             raise TypeError("parallel_sink_batches must be bool")
         if not isinstance(self.client_device_threshold, float):
             raise TypeError("client_device_threshold must be a float")
+        if self.rescan_threshold is not None:
+            if isinstance(self.rescan_threshold, bool) or not isinstance(
+                self.rescan_threshold, (str, int)
+            ):
+                raise TypeError("rescan_threshold must be a str, an int or None")
+            parse_rescan_threshold(self.rescan_threshold, self.min_device_size)
         if not isinstance(self.num_py_executors, int):
             raise TypeError("num_py_executors must be an int")
         if not isinstance(self.kvikio_remote_io_backend, kvikio.RemoteIOBackend):
