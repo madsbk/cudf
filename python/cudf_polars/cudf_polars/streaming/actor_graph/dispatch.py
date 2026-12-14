@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
     import cudf_polars.quent._context
     from cudf_polars.dsl.ir import IR, IRExecutionContext
+    from cudf_polars.streaming.actor_graph.io_throttle import IOThrottle
     from cudf_polars.streaming.actor_graph.utils import ChannelManager
     from cudf_polars.streaming.base import (
         PartitionInfo,
@@ -71,6 +72,8 @@ class GenState(TypedDict):
         Mapping from IR nodes to physical-plan Quent operators.
     quent_query_worker_state
         State for the query executing on this worker.
+    io_throttle
+        The read throttle of the rank, or ``None`` to not throttle reads.
     """
 
     context: Context
@@ -85,6 +88,7 @@ class GenState(TypedDict):
     partitioning_requests: dict[IR, tuple[PartitioningRequest, ...]]
     quent_operator_map: dict[IR, uuid.UUID] | None
     quent_query_worker_state: cudf_polars.quent._context.QuentQueryWorkerState | None
+    io_throttle: IOThrottle | None
 
 
 def ir_context_for_node(rec: SubNetGenerator, ir: IR) -> IRExecutionContext:

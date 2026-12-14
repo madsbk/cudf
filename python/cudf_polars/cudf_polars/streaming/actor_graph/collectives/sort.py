@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -87,6 +88,7 @@ if TYPE_CHECKING:
 
     from cudf_polars.dsl.ir import IRExecutionContext
     from cudf_polars.streaming.actor_graph.dispatch import SubNetGenerator
+    from cudf_polars.streaming.actor_graph.io_throttle import IOThrottle
     from cudf_polars.streaming.actor_graph.tracing import ActorTracer
     from cudf_polars.typing import Schema
     from cudf_polars.utils.config import StreamingExecutor
@@ -302,6 +304,7 @@ async def _insert_chunks_into_shuffle(
     metadata_in: ChannelMetadata,
     sort_boundaries_df: DataFrame,
     by: list[str],
+    io_throttle: IOThrottle | None,
 ) -> Sort:
     """Insert each buffered chunk into the shuffle with sort-based splits."""
     column_order = list(ir.order)
@@ -316,39 +319,54 @@ async def _insert_chunks_into_shuffle(
                 del msg
                 continue
             seq_num = msg.sequence_number
-            # The chunk's data moves into shuffler-owned packed buffers,
-            # nothing lasting is added.
-            available_chunk, _ = await make_table_chunks_available_or_wait(
-                context,
-                TableChunk.from_message(msg, br=context.br()),
-                reserve_extra=0,
-                net_memory_delta=0,
-                reservation_context=ir_context.maybe_reservation_context(
-                    ReservationSite.SHUFFLE_INPUT
-                ),
+            chunk = TableChunk.from_message(msg, br=context.br())
+            del msg
+            reservation_context = ir_context.maybe_reservation_context(
+                ReservationSite.SHUFFLE_INPUT
             )
-            tbl = available_chunk.table_view()
-            sort_cols_tbl = plc.Table([tbl.columns()[i] for i in by_indices])
-
-            with stream_ordered_after(
-                ir_context.get_cuda_stream,
-                upstreams=(available_chunk.stream, sort_boundaries_df.stream),
-            ) as stream:
-                # TODO: Pre-sort chunks if they do not originate from the
-                # ChunkStore. (Not possible until we use _global_sort outside
-                # of sort_actor.)
-                splits = await ir_context.to_thread(
-                    find_sort_splits,
-                    sort_cols_tbl,
-                    sort_boundaries_df.table,
-                    seq_num,
-                    column_order,
-                    null_order,
-                    stream=stream,
-                    chunk_relative=True,
+            # The replay of the buffered chunks is a read: making a chunk
+            # available and packing its pieces bring data into device memory.
+            async with (
+                nullcontext()
+                if io_throttle is None
+                else io_throttle.read(
+                    chunk.make_available_cost() + chunk.data_alloc_size(),
+                    ir_context,
+                    reservation_context,
                 )
-            await inserter.insert_split(available_chunk, splits)
-            del tbl, sort_cols_tbl, available_chunk
+            ):
+                # The chunk's data moves into shuffler-owned packed buffers,
+                # nothing lasting is added.
+                available_chunk, _ = await make_table_chunks_available_or_wait(
+                    context,
+                    chunk,
+                    reserve_extra=0,
+                    net_memory_delta=0,
+                    reservation_context=reservation_context,
+                )
+                del chunk
+                tbl = available_chunk.table_view()
+                sort_cols_tbl = plc.Table([tbl.columns()[i] for i in by_indices])
+
+                with stream_ordered_after(
+                    ir_context.get_cuda_stream,
+                    upstreams=(available_chunk.stream, sort_boundaries_df.stream),
+                ) as stream:
+                    # TODO: Pre-sort chunks if they do not originate from the
+                    # ChunkStore. (Not possible until we use _global_sort outside
+                    # of sort_actor.)
+                    splits = await ir_context.to_thread(
+                        find_sort_splits,
+                        sort_cols_tbl,
+                        sort_boundaries_df.table,
+                        seq_num,
+                        column_order,
+                        null_order,
+                        stream=stream,
+                        chunk_relative=True,
+                    )
+                await inserter.insert_split(available_chunk, splits)
+                del tbl, sort_cols_tbl, available_chunk
 
     post_sort_ir = ir
     if ir.stable:
@@ -463,6 +481,7 @@ async def _global_sort(
     collective_ids: list[int],
     *,
     tracer: ActorTracer | None,
+    io_throttle: IOThrottle | None,
 ) -> None:
     """Global sort."""
     order_keys = sort_to_order_keys(ir)
@@ -496,6 +515,7 @@ async def _global_sort(
             metadata_in,
             sort_boundaries_df,
             by,
+            io_throttle,
         )
         await _extract_partitions_and_send(
             context,
@@ -520,6 +540,7 @@ async def sort_actor(
     by: list[str],
     executor: StreamingExecutor,
     collective_ids: list[int],
+    io_throttle: IOThrottle | None = None,
 ) -> None:
     """Streaming sort actor."""
     ch_sample_replay: Channel[TableChunk] = context.create_channel()
@@ -663,6 +684,7 @@ async def sort_actor(
                     sort_boundaries_df,
                     collective_ids,
                     tracer=tracer,
+                    io_throttle=io_throttle,
                 ),
             )
 
@@ -709,6 +731,7 @@ def _sort_rapidsmpf_network(ir: Sort, rec: SubNetGenerator) -> tuple[dict, dict]
             by=by,
             executor=executor,
             collective_ids=collective_ids,
+            io_throttle=rec.state["io_throttle"],
         )
     ]
     return nodes, channels

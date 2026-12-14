@@ -46,6 +46,7 @@ if TYPE_CHECKING:
         GenState,
         SubNetGenerator,
     )
+    from cudf_polars.streaming.actor_graph.io_throttle import IOThrottle
     from cudf_polars.streaming.base import PartitionInfo, StatsCollector
     from cudf_polars.streaming.parallel import ConfigOptions
     from cudf_polars.utils.config import StreamingExecutor
@@ -220,6 +221,7 @@ def generate_network(
     quent_operator_map: dict[IR, uuid.UUID] | None = None,
     quent_query_worker_state: cudf_polars.quent._context.QuentQueryWorkerState
     | None = None,
+    io_throttle: IOThrottle | None = None,
 ) -> tuple[list[Any], DeferredMessages]:
     """
     Translate the IR graph to a RapidsMPF streaming network.
@@ -252,6 +254,8 @@ def generate_network(
     quent_query_worker_state
         The Quent query-worker state for this rank, or ``None`` when tracing is
         disabled.
+    io_throttle
+        The read throttle of the rank, or ``None`` to not throttle reads.
 
     Returns
     -------
@@ -285,6 +289,7 @@ def generate_network(
         "partitioning_requests": partitioning_requests,
         "quent_operator_map": quent_operator_map,
         "quent_query_worker_state": quent_query_worker_state,
+        "io_throttle": io_throttle,
     }
     mapper: SubNetGenerator = CachingVisitor(
         generate_ir_sub_network_wrapper, state=state

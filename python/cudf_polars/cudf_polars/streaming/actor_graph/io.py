@@ -68,6 +68,7 @@ if TYPE_CHECKING:
 
     from cudf_polars.dsl.ir import IR, IRExecutionContext
     from cudf_polars.streaming.actor_graph.core import SubNetGenerator
+    from cudf_polars.streaming.actor_graph.io_throttle import IOThrottle
     from cudf_polars.streaming.actor_graph.tracing import ActorTracer
     from cudf_polars.streaming.base import (
         IOPartitionPlan,
@@ -179,6 +180,7 @@ async def dataframescan_node(
     rows_per_partition: int,
     estimated_chunk_bytes: int,
     distributed_scan: bool,
+    io_throttle: IOThrottle | None = None,
 ) -> None:
     """
     DataFrameScan node for rapidsmpf.
@@ -210,6 +212,8 @@ async def dataframescan_node(
         If ``False``, the DataFrame is treated as rank-local and each rank
         scans its local DataFrame in full. This is normally used in
         ``Cluster.SPMD`` mode.
+    io_throttle
+        The read throttle of the rank, or ``None`` to not throttle reads.
     """
     async with shutdown_on_error(
         context,
@@ -294,6 +298,7 @@ async def dataframescan_node(
                     ir_context,
                     estimated_chunk_bytes,
                     tracer=tracer,
+                    io_throttle=io_throttle,
                 )
             await ch_out.drain(context)
             return
@@ -321,6 +326,7 @@ async def dataframescan_node(
                     ir_context,
                     estimated_chunk_bytes,
                     tracer=tracer,
+                    io_throttle=io_throttle,
                 )
             await ch_out.drain(context)
 
@@ -365,6 +371,7 @@ def _(
                 rows_per_partition=rows_per_partition,
                 estimated_chunk_bytes=estimated_chunk_bytes,
                 distributed_scan=config_options.executor.cluster != "spmd",
+                io_throttle=rec.state["io_throttle"],
             )
         ]
     }
@@ -403,6 +410,7 @@ async def _process_and_send_chunk(
     tracer: ActorTracer | None,
     chunk: pl.DataFrame | DataFrame,
     seq_num: int,
+    io_throttle: IOThrottle | None = None,
 ) -> None:
     """Move a raw chunk to the device, validate and filter it, then send it."""
     process = functools.partial(
@@ -426,22 +434,28 @@ async def _process_and_send_chunk(
         input_bytes = int(chunk.estimated_size())
         net_memory_delta = input_bytes
         reservation = input_bytes * (1 + (ir.predicate is not None))
-    with opaque_memory_usage(
-        await reserve_memory(
-            context,
-            size=reservation,
-            net_memory_delta=net_memory_delta,
-            reservation_context=ir_context.maybe_reservation_context(
-                ReservationSite.PYTHON_SCAN
-            ),
-        )
-    ):
-        df = await ir_context.to_thread(process)
-    # A GPU source can keep its frame alive after yielding it.
-    chunk_out = TableChunk.from_pylibcudf_table(
-        df.table, df.stream, exclusive_view=df is not chunk, br=context.br()
+    reservation_context = ir_context.maybe_reservation_context(
+        ReservationSite.PYTHON_SCAN
     )
-    del df
+    async with (
+        nullcontext()
+        if io_throttle is None
+        else io_throttle.read(reservation, ir_context, reservation_context)
+    ):
+        with opaque_memory_usage(
+            await reserve_memory(
+                context,
+                size=reservation,
+                net_memory_delta=net_memory_delta,
+                reservation_context=reservation_context,
+            )
+        ):
+            df = await ir_context.to_thread(process)
+        # A GPU source can keep its frame alive after yielding it.
+        chunk_out = TableChunk.from_pylibcudf_table(
+            df.table, df.stream, exclusive_view=df is not chunk, br=context.br()
+        )
+        del df
     await send_chunk(
         context,
         ch_out,
@@ -459,6 +473,7 @@ async def python_scan_node(
     ir: PythonScan,
     ir_context: IRExecutionContext,
     ch_out: Channel[TableChunk],
+    io_throttle: IOThrottle | None = None,
 ) -> None:
     """
     PythonScan node for rapidsmpf.
@@ -475,6 +490,8 @@ async def python_scan_node(
         The execution context for the IR node.
     ch_out
         The output Channel[TableChunk].
+    io_throttle
+        The read throttle of the rank, or ``None`` to not throttle reads.
     """
     async with shutdown_on_error(
         context,
@@ -531,6 +548,7 @@ async def python_scan_node(
                     tracer,
                     cast("pl.DataFrame | DataFrame", chunk),
                     seq_num,
+                    io_throttle,
                 )
                 seq_num += 1
             if seq_num != announced:
@@ -549,7 +567,14 @@ async def python_scan_node(
             )
             for seq_num, chunk in enumerate(chunks):
                 await _process_and_send_chunk(
-                    context, ch_out, ir, ir_context, tracer, chunk, seq_num
+                    context,
+                    ch_out,
+                    ir,
+                    ir_context,
+                    tracer,
+                    chunk,
+                    seq_num,
+                    io_throttle,
                 )
         await ch_out.drain(context)
 
@@ -569,6 +594,7 @@ def _(
                 ir,
                 ir_context,
                 channels[ir].reserve_input_slot(),
+                io_throttle=rec.state["io_throttle"],
             )
         ]
     }
@@ -583,6 +609,7 @@ async def read_chunk(
     ir_context: IRExecutionContext,
     estimated_chunk_bytes: int,
     tracer: ActorTracer | None = None,
+    io_throttle: IOThrottle | None = None,
 ) -> None:
     """
     Read a chunk from disk and send it to the output channel.
@@ -604,6 +631,8 @@ async def read_chunk(
         for admission before launching the read.
     tracer
         The actor tracer for collecting runtime statistics.
+    io_throttle
+        The read throttle of the rank, or ``None`` to not throttle the read.
     """
     reservation_bytes = (
         estimated_chunk_bytes
@@ -623,27 +652,35 @@ async def read_chunk(
             ),
         )
 
-    reservation = await reserve_memory(
-        context,
-        size=reservation_bytes,
-        net_memory_delta=estimated_chunk_bytes,
-        reservation_context=ir_context.maybe_reservation_context(
-            ReservationSite.SCAN_READ
-        ),
+    reservation_context = ir_context.maybe_reservation_context(
+        ReservationSite.SCAN_READ
     )
-    with opaque_memory_usage(reservation):
-        df = await ir_context.to_thread(
-            task.do_evaluate,
-            *task._non_child_args,
-            context=ir_context,
+    # The throttle admits the next read once this one has allocated its
+    # output, not once it is sent, since a send can wait for downstream actors.
+    async with (
+        nullcontext()
+        if io_throttle is None
+        else io_throttle.read(reservation_bytes, ir_context, reservation_context)
+    ):
+        reservation = await reserve_memory(
+            context,
+            size=reservation_bytes,
+            net_memory_delta=estimated_chunk_bytes,
+            reservation_context=reservation_context,
         )
-        chunk = TableChunk.from_pylibcudf_table(
-            df.table,
-            df.stream,
-            exclusive_view=True,
-            br=context.br(),
-        )
-        del df
+        with opaque_memory_usage(reservation):
+            df = await ir_context.to_thread(
+                task.do_evaluate,
+                *task._non_child_args,
+                context=ir_context,
+            )
+            chunk = TableChunk.from_pylibcudf_table(
+                df.table,
+                df.stream,
+                exclusive_view=True,
+                br=context.br(),
+            )
+            del df
 
     await send_chunk(
         context,
@@ -669,6 +706,7 @@ async def scan_node(
     infer_ordering: bool,
     num_producers: int,
     estimated_chunk_bytes: int,
+    io_throttle: IOThrottle | None = None,
 ) -> None:
     """
     Scan node for rapidsmpf.
@@ -698,6 +736,8 @@ async def scan_node(
     estimated_chunk_bytes
         Estimated retained output size of each chunk in bytes. Used to estimate
         peak memory for admission before launching each read.
+    io_throttle
+        The read throttle of the rank, or ``None`` to not throttle reads.
     """
     tasks: Sequence[ScanTask] = ir.tasks
 
@@ -748,6 +788,7 @@ async def scan_node(
                     ir_context,
                     estimated_chunk_bytes,
                     tracer=tracer,
+                    io_throttle=io_throttle,
                 )
             await ch_out.drain(context)
             return
@@ -775,6 +816,7 @@ async def scan_node(
                     ir_context,
                     estimated_chunk_bytes,
                     tracer=tracer,
+                    io_throttle=io_throttle,
                 )
             await ch_out.drain(context)
 
@@ -828,6 +870,7 @@ def _(
             estimated_chunk_bytes=(
                 plan.estimated_chunk_bytes or executor.target_partition_size
             ),
+            io_throttle=rec.state["io_throttle"],
         )
     ]
     return nodes, channels

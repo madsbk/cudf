@@ -379,6 +379,7 @@ def test_validate_cluster() -> None:
         "sink_to_directory",
         "parallel_sink_batches",
         "client_device_threshold",
+        "io_throttle_stall_timeout",
         "max_concurrent_io_tasks",
         "num_py_executors",
         "kvikio_nthreads",

@@ -43,6 +43,7 @@ from cudf_polars.streaming.actor_graph.collectives import (
 )
 from cudf_polars.streaming.actor_graph.collectives.common import reserve_op_id
 from cudf_polars.streaming.actor_graph.core import generate_network
+from cudf_polars.streaming.actor_graph.io_throttle import IOThrottle
 from cudf_polars.streaming.actor_graph.utils import chunk_to_frame, empty_table_chunk
 from cudf_polars.streaming.base import StatsCollector
 from cudf_polars.streaming.parallel import lower_ir_graph_with_node_map
@@ -687,6 +688,11 @@ def execute_ir_on_rank(
     """
     metadata_collector: list[ChannelMetadata] = []
 
+    throttle = IOThrottle.from_context(
+        ctx,
+        config_options.executor.io_throttle,
+        stall_window=config_options.executor.io_throttle_stall_timeout,
+    )
     nodes, output = generate_network(
         ctx,
         comm,
@@ -699,6 +705,7 @@ def execute_ir_on_rank(
         metadata_collector=metadata_collector,
         quent_operator_map=quent_operator_map,
         quent_query_worker_state=quent_query_worker_state,
+        io_throttle=throttle,
     )
 
     try:

@@ -314,6 +314,22 @@ class StreamingOptions:
         Env: ``CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE``.
         Default: ``"never"``.
         Category: executor.
+    io_throttle
+        When reads are throttled to keep device memory within its limit. With
+        ``"on_spill"``, from the first time a rank needs to spill device memory
+        during a query, it reads one chunk at a time and waits for device room
+        before each read.
+        Before that, reads run with ``max_concurrent_io_tasks``. ``"off"``
+        disables it.
+        Env: ``CUDF_POLARS__EXECUTOR__IO_THROTTLE``.
+        Default: ``"on_spill"``.
+        Category: executor.
+    io_throttle_stall_timeout
+        Seconds a throttled read waits for device room without progress (nothing
+        spilled and no device memory released) before it goes ahead anyway.
+        Env: ``CUDF_POLARS__EXECUTOR__IO_THROTTLE_STALL_TIMEOUT``.
+        Default: ``30.0``.
+        Category: executor.
     max_rows_per_partition
         Maximum rows per partition.
         Env: ``CUDF_POLARS__EXECUTOR__MAX_ROWS_PER_PARTITION``.
@@ -480,6 +496,12 @@ class StreamingOptions:
     )
     rank_local_cpu_compute: str | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE"
+    )
+    io_throttle: str | Unspecified = _opt(
+        "executor", "CUDF_POLARS__EXECUTOR__IO_THROTTLE"
+    )
+    io_throttle_stall_timeout: float | Unspecified = _opt(
+        "executor", "CUDF_POLARS__EXECUTOR__IO_THROTTLE_STALL_TIMEOUT", float
     )
     max_rows_per_partition: int | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__MAX_ROWS_PER_PARTITION", int
@@ -916,6 +938,26 @@ class StreamingOptions:
             help=textwrap.dedent("""\
                 When to evaluate operations on the CPU with Polars.
                 Env: CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE. Built-in default: never."""),
+        )
+        g.add_argument(
+            "--io-throttle",
+            dest="io_throttle",
+            default=None,
+            type=str,
+            choices=["on_spill", "off"],
+            help=textwrap.dedent("""\
+                When reads are throttled to keep device memory within its limit.
+                Env: CUDF_POLARS__EXECUTOR__IO_THROTTLE. Built-in default: on_spill."""),
+        )
+        g.add_argument(
+            "--io-throttle-stall-timeout",
+            dest="io_throttle_stall_timeout",
+            default=None,
+            type=float,
+            help=textwrap.dedent("""\
+                Seconds a throttled read waits for device room without progress
+                before it goes ahead anyway.
+                Env: CUDF_POLARS__EXECUTOR__IO_THROTTLE_STALL_TIMEOUT. Built-in default: 30.0."""),
         )
         g.add_argument(
             "--max-rows-per-partition",

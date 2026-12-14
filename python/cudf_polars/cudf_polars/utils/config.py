@@ -240,6 +240,21 @@ class RankLocalCPUComputeMode(enum.StrEnum):
     ALWAYS = "always"
 
 
+class IOThrottleMode(enum.StrEnum):
+    """
+    When the streaming executor throttles reads to keep device memory within its limit.
+
+    * ``IOThrottleMode.ON_SPILL`` : Once a rank first needs to spill device
+      memory during a query, it reads one chunk at a time for the rest of the
+      query and waits for device room before each read. Before that, reads
+      run with ``max_concurrent_io_tasks``.
+    * ``IOThrottleMode.OFF`` : Never throttle reads.
+    """
+
+    ON_SPILL = "on_spill"
+    OFF = "off"
+
+
 class Cluster(enum.StrEnum):
     """
     The cluster configuration for the streaming executor.
@@ -1098,6 +1113,21 @@ class StreamingExecutor:
         ``RankLocalCPUComputeMode.NEVER`` by default. Only applies inside streaming
         actors. This can be set using the
         ``CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE`` environment variable.
+    io_throttle
+        When reads are throttled to keep device memory within its limit.
+        ``IOThrottleMode.ON_SPILL`` by default: from the first time a rank
+        needs to spill device memory during a query, it reads one chunk at a
+        time and waits for device room before each read. Before that, reads run
+        with ``max_concurrent_io_tasks``. Reads include the sort's replay of its
+        buffered chunks into the shuffle. ``IOThrottleMode.OFF`` disables it.
+        This can be set using the ``CUDF_POLARS__EXECUTOR__IO_THROTTLE``
+        environment variable.
+    io_throttle_stall_timeout
+        Seconds a throttled read waits for device room without progress, that
+        is with nothing spilled and no device memory released, before it goes
+        ahead anyway. 30.0 by default. This can be set using the
+        ``CUDF_POLARS__EXECUTOR__IO_THROTTLE_STALL_TIMEOUT`` environment
+        variable.
     max_rows_per_partition
         The maximum number of rows to process per partition. 1_000_000 by default.
         When the number of rows exceeds this value, the query will be split into
@@ -1270,6 +1300,18 @@ class StreamingExecutor:
             default=RankLocalCPUComputeMode.NEVER,
         )
     )
+    io_throttle: IOThrottleMode = dataclasses.field(
+        default_factory=_make_default_factory(
+            f"{_env_prefix}__IO_THROTTLE",
+            IOThrottleMode.__call__,
+            default=IOThrottleMode.ON_SPILL,
+        )
+    )
+    io_throttle_stall_timeout: float = dataclasses.field(
+        default_factory=_make_default_factory(
+            f"{_env_prefix}__IO_THROTTLE_STALL_TIMEOUT", float, default=30.0
+        )
+    )
     max_rows_per_partition: int = dataclasses.field(
         default_factory=_make_default_factory(
             f"{_env_prefix}__MAX_ROWS_PER_PARTITION", int, default=1_000_000
@@ -1371,6 +1413,7 @@ class StreamingExecutor:
             "rank_local_cpu_compute",
             RankLocalCPUComputeMode(self.rank_local_cpu_compute),
         )
+        object.__setattr__(self, "io_throttle", IOThrottleMode(self.io_throttle))
         if (
             isinstance(self.target_partition_size, int)
             and self.target_partition_size < 1
@@ -1444,6 +1487,18 @@ class StreamingExecutor:
             raise TypeError("parallel_sink_batches must be bool")
         if not isinstance(self.client_device_threshold, float):
             raise TypeError("client_device_threshold must be a float")
+        if isinstance(self.io_throttle_stall_timeout, bool) or not isinstance(
+            self.io_throttle_stall_timeout, int | float
+        ):
+            raise TypeError("io_throttle_stall_timeout must be a number")
+        object.__setattr__(
+            self, "io_throttle_stall_timeout", float(self.io_throttle_stall_timeout)
+        )
+        if not 0 < self.io_throttle_stall_timeout < float("inf"):
+            raise ValueError(
+                "io_throttle_stall_timeout must be positive and finite, got "
+                f"{self.io_throttle_stall_timeout}"
+            )
         if not isinstance(self.num_py_executors, int):
             raise TypeError("num_py_executors must be an int")
         if not isinstance(self.kvikio_remote_io_backend, kvikio.RemoteIOBackend):
