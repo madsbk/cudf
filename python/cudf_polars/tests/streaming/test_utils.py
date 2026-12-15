@@ -14,7 +14,8 @@ from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.containers import DataFrame, DataType
 from cudf_polars.dsl import expr
-from cudf_polars.dsl.ir import IRExecutionContext
+from cudf_polars.dsl.ir import GroupBy, IRExecutionContext
+from cudf_polars.dsl.translate import Translator
 from cudf_polars.streaming.actor_graph import utils
 from cudf_polars.streaming.actor_graph.utils import ChunkStore
 from cudf_polars.streaming.utils import _concat, _leaf_column_names
@@ -109,3 +110,50 @@ def test_sample_inputs_cleans_failed_samples(
             )
         )
     assert not context.spillable_messages().get_content_descriptions()
+
+
+def test_opaque_peaks():
+    peaks = utils.OpaquePeaks(default_ratio=2.0, margin=1.5, slack=10, max_keys=2)
+    assert peaks.reservation(1, 100) == 2 * 100 + 10
+    peaks.record(1, 100, 310)
+    assert peaks.reservation(1, 100) == 1.5 * 3 * 100 + 10
+    # A smaller peak doesn't lower the learned ratio.
+    peaks.record(1, 100, 110)
+    assert peaks.reservation(1, 200) == 1.5 * 3 * 200 + 10
+    # A peak within the slack learns a ratio of zero.
+    peaks.record(2, 100, 5)
+    assert peaks.reservation(2, 100) == 10
+    # The least recently used key is dropped.
+    peaks.reservation(1, 100)
+    peaks.record(3, 100, 110)
+    assert peaks.reservation(2, 100) == 2 * 100 + 10
+    assert peaks.reservation(1, 100) == 1.5 * 3 * 100 + 10
+
+
+def test_evaluate_chunk_learns_groupby_peak(spmd_engine, make_table_chunk, monkeypatch):
+    peaks = utils.OpaquePeaks(slack=0)
+    monkeypatch.setattr(utils, "GROUPBY_PEAKS", peaks)
+    recorded = []
+    record = peaks.record
+    monkeypatch.setattr(
+        peaks, "record", lambda *args: (recorded.append(args), record(*args))
+    )
+    nrows = 100_000
+    frame = pl.DataFrame(
+        {"a": pl.int_range(nrows, eager=True), "v": pl.int_range(nrows, eager=True)}
+    )
+    q = frame.lazy().group_by("a").agg(pl.col("v").sum())
+    ir = Translator(q._ldf.visit(), pl.GPUEngine()).translate_ir()
+    while not isinstance(ir, GroupBy):
+        (ir,) = ir.children
+    ir_context = IRExecutionContext(py_executor=spmd_engine.py_executor)
+    for _ in range(2):
+        chunk = make_table_chunk(frame)
+        result = asyncio.run(
+            utils.evaluate_chunk(spmd_engine.context, chunk, ir, ir_context=ir_context)
+        )
+        assert result.shape[0] == nrows
+    (key, input_bytes, first_peak), (_, _, second_peak) = recorded
+    assert input_bytes == frame.estimated_size()
+    assert 0 < first_peak <= peaks.reservation(key, input_bytes)
+    assert second_peak <= peaks.reservation(key, input_bytes)

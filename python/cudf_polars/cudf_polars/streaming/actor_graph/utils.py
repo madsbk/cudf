@@ -11,7 +11,8 @@ import logging
 import math
 import operator
 import struct
-from collections import deque
+import threading
+from collections import OrderedDict, deque
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, replace
 from enum import Enum, auto
@@ -35,6 +36,7 @@ from pylibcudf.gpumemoryview import _CudaDeviceBuffer
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.memory_reservation import opaque_memory_usage
 from rapidsmpf.memory.packed_data import PackedData
+from rapidsmpf.statistics import Statistics
 from rapidsmpf.streaming.coll.allgather import AllGather
 from rapidsmpf.streaming.core.memory_reserve_or_wait import reserve_memory
 from rapidsmpf.streaming.core.message import Message
@@ -42,7 +44,7 @@ from rapidsmpf.streaming.core.message import Message
 from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.cpu_evaluate import evaluate_ir
 from cudf_polars.dsl.expressions.base import Col
-from cudf_polars.dsl.ir import Select
+from cudf_polars.dsl.ir import GroupBy, Select
 from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.partitioning import NormalizedPartitioning
@@ -73,6 +75,7 @@ if TYPE_CHECKING:
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.memory.buffer_resource import BufferResource, SpillRecorder
     from rapidsmpf.memory.reservation_events import ReservationContext
+    from rapidsmpf.rmm_resource_adaptor import RmmResourceAdaptor
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
     from rapidsmpf.streaming.core.spillable_messages import SpillableMessages
@@ -739,6 +742,100 @@ class ChunkInputMode(Enum):
     CONSUME = auto()
 
 
+class OpaquePeaks:
+    """
+    Learned peak device memory of opaque evaluations, per IR node.
+
+    For each key, holds the largest peak device allocation seen per byte of
+    input, after subtracting ``slack`` bytes. ``reservation`` returns ``margin``
+    times that ratio times the input size, plus ``slack``, and uses
+    ``default_ratio`` before the first measurement.
+
+    Parameters
+    ----------
+    default_ratio
+        Peak bytes per input byte before the first measurement.
+    margin
+        Factor on the learned ratio.
+    slack
+        Bytes reserved besides the ratio, for allocations of a fixed size.
+    max_keys
+        Number of keys held. The least recently used key is dropped first.
+    """
+
+    def __init__(
+        self,
+        *,
+        default_ratio: float = 2.0,
+        margin: float = 1.25,
+        slack: int = 8 * 2**20,
+        max_keys: int = 4096,
+    ) -> None:
+        self.default_ratio = default_ratio
+        self.margin = margin
+        self.slack = slack
+        self.max_keys = max_keys
+        self._ratios: OrderedDict[int, float] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def reservation(self, key: int, input_bytes: int) -> int:
+        """
+        Return the bytes to reserve for evaluating ``input_bytes`` of input.
+
+        Parameters
+        ----------
+        key
+            The key of the evaluation.
+        input_bytes
+            The size of the input in bytes.
+
+        Returns
+        -------
+        The number of bytes to reserve.
+        """
+        with self._lock:
+            ratio = self._ratios.get(key)
+            if ratio is not None:
+                self._ratios.move_to_end(key)
+        if ratio is None:
+            return math.ceil(self.default_ratio * input_bytes) + self.slack
+        return math.ceil(self.margin * ratio * input_bytes) + self.slack
+
+    def record(self, key: int, input_bytes: int, peak: int) -> None:
+        """
+        Record the peak device allocation of an evaluation.
+
+        Parameters
+        ----------
+        key
+            The key of the evaluation.
+        input_bytes
+            The size of the input in bytes.
+        peak
+            The peak bytes the evaluation allocated.
+        """
+        ratio = max(0, peak - self.slack) / max(1, input_bytes)
+        with self._lock:
+            self._ratios[key] = max(ratio, self._ratios.get(key, 0.0))
+            self._ratios.move_to_end(key)
+            while len(self._ratios) > self.max_keys:
+                self._ratios.popitem(last=False)
+
+
+# The learned peak device memory of group-by evaluations.
+GROUPBY_PEAKS = OpaquePeaks()
+
+
+def _evaluate_chunk_sync_and_peak(
+    mr: RmmResourceAdaptor, *args: Any, **kwargs: Any
+) -> tuple[AvailableTableChunk, int]:
+    """Run ``_evaluate_chunk_sync`` and return its result and peak allocation."""
+    stats = Statistics(enable=True)
+    with stats.memory_profiling(mr, "evaluate"):
+        result = _evaluate_chunk_sync(*args, **kwargs)
+    return result, stats.get_memory_records()["evaluate"].scoped.peak()
+
+
 async def evaluate_chunk(
     context: Context,
     chunk: TableChunk,
@@ -801,7 +898,12 @@ async def evaluate_chunk(
         if not TableChunk.is_available(chunk):
             raise ValueError("BORROW_AVAILABLE requires an available TableChunk")
         available = chunk
-    reserve_extra = chunk.data_alloc_size()
+    input_bytes = chunk.data_alloc_size()
+    reserve_extra = input_bytes
+    peaks_key = None
+    if isinstance(irs[0], GroupBy):
+        peaks_key = hash(tuple(ir.get_stable_id() for ir in irs))
+        reserve_extra = GROUPBY_PEAKS.reservation(peaks_key, input_bytes)
     if (
         consume_input
         and ir_context.rank_local_cpu_compute == RankLocalCPUComputeMode.NEVER
@@ -852,8 +954,19 @@ async def evaluate_chunk(
             ir_context, rank_local_cpu_compute=RankLocalCPUComputeMode.ALWAYS
         )
     with opaque_memory_usage(reservation):
-        return await ir_context.to_thread(
-            _evaluate_chunk_sync,
+        if peaks_key is None:
+            return await ir_context.to_thread(
+                _evaluate_chunk_sync,
+                available,
+                irs,
+                ir_context,
+                context.br(),
+                ordering_metadata=ordering_metadata,
+                consume_input=consume_input,
+            )
+        result, peak = await ir_context.to_thread(
+            _evaluate_chunk_sync_and_peak,
+            context.br().device_mr_adaptor(),
             available,
             irs,
             ir_context,
@@ -861,6 +974,8 @@ async def evaluate_chunk(
             ordering_metadata=ordering_metadata,
             consume_input=consume_input,
         )
+    GROUPBY_PEAKS.record(peaks_key, input_bytes, peak)
+    return result
 
 
 async def allgather_and_reduce(
