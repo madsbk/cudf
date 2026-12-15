@@ -155,6 +155,22 @@ def test_executor_options_parallel_sink_batches_env(
     )
 
 
+def test_executor_options_two_step_shuffle_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CUDF_POLARS__EXECUTOR__TWO_STEP_SHUFFLE", "1")
+    monkeypatch.setenv("CUDF_POLARS__EXECUTOR__TWO_STEP_SHUFFLE_GROUP_BYTES", "4096")
+    options = StreamingOptions().to_executor_options()
+    assert options["two_step_shuffle"] is True
+    assert options["two_step_shuffle_group_bytes"] == 4096
+    assert (
+        StreamingOptions(two_step_shuffle=False).to_executor_options()[
+            "two_step_shuffle"
+        ]
+        is False
+    )
+
+
 def test_executor_options_join_filter_pushdown_disabled() -> None:
     result = StreamingOptions(join_filter_pushdown=None).to_executor_options()
     assert result["join_filter_pushdown"] is None

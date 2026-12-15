@@ -32,7 +32,7 @@ from cudf_polars.dsl.utils.naming import names_to_indices, unique_names
 from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.collectives.ordering import adjust_ordering
-from cudf_polars.streaming.actor_graph.collectives.shuffle import ShuffleManager
+from cudf_polars.streaming.actor_graph.collectives.shuffle import make_hash_shuffle
 from cudf_polars.streaming.actor_graph.collectives.slice_exchange import SparseExchange
 from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
@@ -428,11 +428,13 @@ async def _shuffle_reduce(
     extract_irs = [decomposed.reduction_ir] + (
         [decomposed.select_ir] if decomposed.select_ir else []
     )
-    async with ShuffleManager(
+    async with make_hash_shuffle(
         shuffle_context,
         shuffle_comm,
         modulus,
         collective_id,
+        ir_context=ir_context,
+        columns_to_hash=decomposed.shuffle_indices,
         reservation_context=ir_context.maybe_reservation_context(
             ReservationSite.SHUFFLE_DATA
         ),

@@ -5,16 +5,20 @@ from __future__ import annotations
 
 import asyncio
 
+import pyarrow as pa
 import pytest
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
+import pylibcudf as plc
 from cudf_streaming.channel_metadata import (
     ChannelMetadata,
     HashScheme,
     Partitioning,
 )
 from cudf_streaming.table_chunk import TableChunk
+from rmm.pylibrmm.stream import DEFAULT_STREAM
 
 from cudf_polars.containers import DataFrame, DataType
 from cudf_polars.dsl import expr
@@ -25,6 +29,8 @@ from cudf_polars.streaming.actor_graph.collectives.common import reserve_op_id
 from cudf_polars.streaming.actor_graph.collectives.shuffle import (
     LocalRepartitioner,
     ShuffleManager,
+    TwoStepHashShuffle,
+    _rank_major_gather_map,
 )
 from cudf_polars.streaming.actor_graph.utils import (
     _is_already_partitioned,
@@ -332,3 +338,205 @@ def test_local_repartitioner_index(spmd_engine, local_count) -> None:
             engine=spmd_engine, local_df=local_df, op_id=op_id
         )
     assert global_df.height == 12 * comm.nranks
+
+
+_TWO_STEP_SCHEMA = {"key": pl.Int64, "s": pl.String, "val": pl.Int64}
+
+
+def _two_step_input(rank: int) -> list[pl.DataFrame]:
+    """Rank-local input chunks with null keys, strings and one empty chunk."""
+    frames = []
+    for i, nrows in enumerate([60, 0, 75, 120]):
+        base = 1000 * rank + 100 * i
+        frames.append(
+            pl.DataFrame(
+                {
+                    "key": [
+                        None if j % 11 == 0 else (base + j) % 37 for j in range(nrows)
+                    ],
+                    "s": [
+                        None if j % 7 == 0 else f"r{rank}c{i}j{j}" for j in range(nrows)
+                    ],
+                    "val": [base + j for j in range(nrows)],
+                },
+                schema=_TWO_STEP_SCHEMA,
+            )
+        )
+    return frames
+
+
+async def _run_hash_shuffle(
+    context, make_shuffle, frames: list[pl.DataFrame], *, by_keys: bool
+) -> dict[int, pl.DataFrame | None]:
+    """Insert ``frames`` into a hash shuffle and return its local partitions."""
+    names = list(_TWO_STEP_SCHEMA)
+    dtypes = [DataType(dt) for dt in _TWO_STEP_SCHEMA.values()]
+    schema = dict(zip(names, dtypes, strict=True))
+    key = expr.NamedExpr("key", expr.Col(schema["key"], "key"))
+    stream = context.br().stream_pool.get_stream()
+    partitions: dict[int, pl.DataFrame | None] = {}
+    with reserve_op_id() as op_id:
+        async with make_shuffle(op_id, schema, key) as shuffle:
+            async with shuffle.inserting() as inserter:
+                for frame in frames:
+                    cudf_df = DataFrame.from_polars(frame, stream)
+                    chunk = TableChunk.from_pylibcudf_table(
+                        cudf_df.table, stream, exclusive_view=True, br=context.br()
+                    )
+                    del cudf_df
+                    if by_keys:
+                        await inserter.insert_hash_keys(chunk, (key,), schema)
+                    else:
+                        await inserter.insert_hash(chunk, (0,))
+            for pid in shuffle.local_partitions():
+                table = await shuffle.extract_chunk(pid, stream)
+                partitions[pid] = (
+                    None
+                    if table.num_columns() == 0
+                    else DataFrame.from_table(table, names, dtypes, stream)
+                    .to_polars()
+                    .sort(names, nulls_last=True)
+                )
+    return partitions
+
+
+@pytest.mark.spmd
+@pytest.mark.parametrize("num_partitions", [1, 3, 8, 13])
+@pytest.mark.parametrize("by_keys", [False, True], ids=["columns", "keys"])
+@pytest.mark.parametrize("inserting", ["all", "rank0", "none"])
+@pytest.mark.parametrize(
+    "group_bytes", [0, 1, 4096], ids=["auto", "piece_per_group", "pieces_per_group"]
+)
+def test_two_step_shuffle_matches_one_step(
+    spmd_engine, num_partitions, by_keys, inserting, group_bytes
+) -> None:
+    """A two-step shuffle gives the same rows per partition ID on the same ranks."""
+    context = spmd_engine.context
+    comm = spmd_engine.comm
+    if comm.nranks < 2:
+        pytest.skip("the two-step shuffle needs more than one rank")
+    inserts = inserting == "all" or (inserting == "rank0" and comm.rank == 0)
+    frames = _two_step_input(comm.rank) if inserts else []
+
+    def one_step(op_id, schema, key):
+        return ShuffleManager(
+            context, comm, num_partitions, op_id, reservation_context=None
+        )
+
+    def two_step(op_id, schema, key):
+        return TwoStepHashShuffle(
+            context,
+            comm,
+            num_partitions,
+            op_id,
+            columns_to_hash=None if by_keys else (0,),
+            keys=(key,) if by_keys else (),
+            schema=schema,
+            get_cuda_stream=context.br().stream_pool.get_stream,
+            group_bytes=group_bytes,
+            reservation_context=None,
+        )
+
+    expected = asyncio.run(
+        _run_hash_shuffle(context, one_step, frames, by_keys=by_keys)
+    )
+    got = asyncio.run(_run_hash_shuffle(context, two_step, frames, by_keys=by_keys))
+
+    assert list(got) == list(expected)
+    for pid, expected_df in expected.items():
+        got_df = got[pid]
+        if expected_df is None:
+            assert got_df is None
+        else:
+            assert got_df is not None
+            assert_frame_equal(got_df, expected_df)
+
+
+def test_rank_major_gather_map() -> None:
+    """Partition segments are reordered so each rank's partitions are adjacent."""
+    # Five partitions of sizes 2, 0, 3, 1, 2: partitions 0, 2, 4 belong to
+    # rank 0 and partitions 1, 3 to rank 1.
+    gather_map = plc.Column.from_arrow(
+        pa.array([10, 11, 12, 13, 14, 15, 16, 17], pa.int32())
+    )
+    offsets = [0, 2, 2, 5, 6, 8]
+    reordered, rank_offsets = _rank_major_gather_map(
+        gather_map, offsets, 2, DEFAULT_STREAM, None
+    )
+    assert rank_offsets == [0, 7, 8]
+    assert reordered.to_arrow().to_pylist() == [10, 11, 12, 13, 14, 16, 17, 15]
+
+
+@pytest.mark.spmd
+@pytest.mark.parametrize("query", ["join", "join_keys", "group_by", "n_unique"])
+def test_two_step_shuffle_option(spmd_engine_factory, query, monkeypatch) -> None:
+    """Queries give the same result with the two-step shuffle on and off."""
+    inserts = 0
+    insert = TwoStepHashShuffle._insert
+
+    async def counting_insert(self, chunk) -> None:
+        nonlocal inserts
+        inserts += 1
+        await insert(self, chunk)
+
+    monkeypatch.setattr(TwoStepHashShuffle, "_insert", counting_insert)
+    left = pl.LazyFrame(
+        {
+            "k": [i % 97 for i in range(2000)],
+            "s": [None if i % 13 == 0 else str(i % 5) for i in range(2000)],
+            "v": range(2000),
+        }
+    )
+    right = pl.LazyFrame({"k": [i % 89 for i in range(500)], "w": range(500)})
+    q = {
+        "join": left.join(right, on="k"),
+        "join_keys": left.join(
+            right, left_on=pl.col("k") * 2, right_on=pl.col("k") * 2
+        ).select("k", "v", "w"),
+        "group_by": left.group_by("k", "s").agg(pl.col("v").sum(), pl.len()),
+        "n_unique": left.group_by("k").agg(pl.col("s").n_unique()),
+    }[query]
+
+    def options(*, two_step: bool) -> StreamingOptions:
+        return StreamingOptions(
+            max_rows_per_partition=100,
+            target_partition_size=1_000,
+            broadcast_limit=1,
+            fallback_mode="raise",
+            two_step_shuffle=two_step,
+        )
+
+    expected = q.collect(engine=spmd_engine_factory(options(two_step=False)))
+    assert inserts == 0
+    engine = spmd_engine_factory(options(two_step=True))
+    got = q.collect(engine=engine)
+    assert_frame_equal(got, expected, check_row_order=False)
+    if engine.nranks > 1:
+        assert inserts > 0
+    else:
+        assert inserts == 0
+
+
+def test_two_step_group_row_cap() -> None:
+    """Receive-side groups are capped by the narrowest row width seen."""
+    shuffle = TwoStepHashShuffle.__new__(TwoStepHashShuffle)
+    shuffle._group_bytes = 20 * 2**30
+    shuffle._group_limit = 2**30
+    shuffle._min_bytes_per_row = 2**63
+    shuffle._limit_group_rows(0, 0)
+    assert shuffle._group_limit == 2**30
+    # 8 bytes per row: 2**30 rows is 8 GiB, under the byte budget.
+    shuffle._limit_group_rows(8_000, 1_000)
+    assert shuffle._group_limit == 8 * 2**30
+    # Wider rows later do not raise the cap.
+    shuffle._limit_group_rows(100_000, 1_000)
+    assert shuffle._group_limit == 8 * 2**30
+    # Narrower rows lower it.
+    shuffle._limit_group_rows(4_000, 1_000)
+    assert shuffle._group_limit == 4 * 2**30
+    # With wide rows the byte budget is the limit.
+    wide = TwoStepHashShuffle.__new__(TwoStepHashShuffle)
+    wide._group_bytes = 2**30
+    wide._min_bytes_per_row = 2**63
+    wide._limit_group_rows(1_000_000, 1_000)
+    assert wide._group_limit == 2**30

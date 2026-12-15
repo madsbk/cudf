@@ -480,6 +480,18 @@ class StreamingOptions:
         Env: ``CUDF_POLARS__EXECUTOR__PARALLEL_SINK_BATCHES``.
         Default: ``False``.
         Category: executor.
+    two_step_shuffle
+        Exchange hash shuffle data in one piece per destination rank and
+        partition it into the output partitions on the receiving rank.
+        Env: ``CUDF_POLARS__EXECUTOR__TWO_STEP_SHUFFLE``.
+        Default: ``False``.
+        Category: executor.
+    two_step_shuffle_group_bytes
+        Unpack cost in bytes of the received data a two-step shuffle
+        partitions at a time. ``0`` = auto.
+        Env: ``CUDF_POLARS__EXECUTOR__TWO_STEP_SHUFFLE_GROUP_BYTES``.
+        Default: ``0``.
+        Category: executor.
     quent_context
         Quent tracing context, or ``None`` to disable tracing.
         Env: ``CUDF_POLARS__EXECUTOR__QUENT_CONTEXT`` (``true``/``false``).
@@ -630,6 +642,12 @@ class StreamingOptions:
     )
     parallel_sink_batches: bool | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__PARALLEL_SINK_BATCHES", parse_boolean
+    )
+    two_step_shuffle: bool | Unspecified = _opt(
+        "executor", "CUDF_POLARS__EXECUTOR__TWO_STEP_SHUFFLE", parse_boolean
+    )
+    two_step_shuffle_group_bytes: int | Unspecified = _opt(
+        "executor", "CUDF_POLARS__EXECUTOR__TWO_STEP_SHUFFLE_GROUP_BYTES", int
     )
     quent_context: QuentConfig | Unspecified | None = _opt(
         "executor",

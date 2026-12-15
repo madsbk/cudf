@@ -1133,6 +1133,20 @@ class StreamingExecutor:
         Run ``sink_batches`` callbacks on each rank when ``maintain_order=False``.
         Enable only when all callbacks are safe to invoke concurrently across
         ranks. Disabled by default.
+    two_step_shuffle
+        Exchange hash shuffle data in one piece per destination rank and
+        partition it into the output partitions on the receiving rank.
+        Only applies with more than one rank. Disabled by default.
+        This can be set using the ``CUDF_POLARS__EXECUTOR__TWO_STEP_SHUFFLE``
+        environment variable.
+    two_step_shuffle_group_bytes
+        Unpack cost in bytes of the received data the receiving rank of a
+        two-step shuffle partitions at a time. Received data spilled to host
+        memory counts twice. ``0`` (default) picks 128 MiB per local output
+        partition, at most one eighth of the device memory limit.
+        This can be set using the
+        ``CUDF_POLARS__EXECUTOR__TWO_STEP_SHUFFLE_GROUP_BYTES`` environment
+        variable.
     dynamic_planning
         Runtime planning configuration, as a dict or
         :class:`~cudf_polars.utils.config.DynamicPlanningOptions` instance.
@@ -1301,6 +1315,16 @@ class StreamingExecutor:
             f"{_env_prefix}__PARALLEL_SINK_BATCHES", _bool_converter, default=False
         )
     )
+    two_step_shuffle: bool = dataclasses.field(
+        default_factory=_make_default_factory(
+            f"{_env_prefix}__TWO_STEP_SHUFFLE", _bool_converter, default=False
+        )
+    )
+    two_step_shuffle_group_bytes: int = dataclasses.field(
+        default_factory=_make_default_factory(
+            f"{_env_prefix}__TWO_STEP_SHUFFLE_GROUP_BYTES", int, default=0
+        )
+    )
     dynamic_planning: DynamicPlanningOptions = dataclasses.field(
         default_factory=DynamicPlanningOptions
     )
@@ -1443,6 +1467,12 @@ class StreamingExecutor:
             raise TypeError("sink_to_directory must be bool")
         if not isinstance(self.parallel_sink_batches, bool):
             raise TypeError("parallel_sink_batches must be bool")
+        if not isinstance(self.two_step_shuffle, bool):
+            raise TypeError("two_step_shuffle must be bool")
+        if not isinstance(self.two_step_shuffle_group_bytes, int):
+            raise TypeError("two_step_shuffle_group_bytes must be an int")
+        if self.two_step_shuffle_group_bytes < 0:
+            raise ValueError("two_step_shuffle_group_bytes must be non-negative")
         if not isinstance(self.client_device_threshold, float):
             raise TypeError("client_device_threshold must be a float")
         if not isinstance(self.num_py_executors, int):

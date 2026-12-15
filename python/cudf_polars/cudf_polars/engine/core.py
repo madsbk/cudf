@@ -1032,6 +1032,8 @@ def _evaluate_on_rank(
         query_id=query_id,
         rank_local_cpu_compute=config_options.executor.rank_local_cpu_compute,
         statistics=ctx.statistics(),
+        two_step_shuffle=config_options.executor.two_step_shuffle,
+        two_step_shuffle_group_bytes=config_options.executor.two_step_shuffle_group_bytes,
     )
 
     prefetch_file_metadata = config_options.parquet_options.prefetch_file_metadata

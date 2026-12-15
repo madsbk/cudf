@@ -378,6 +378,8 @@ def test_validate_cluster() -> None:
         "broadcast_limit",
         "sink_to_directory",
         "parallel_sink_batches",
+        "two_step_shuffle",
+        "two_step_shuffle_group_bytes",
         "client_device_threshold",
         "max_concurrent_io_tasks",
         "num_py_executors",
@@ -390,6 +392,18 @@ def test_validate_streaming_executor_options(option: str) -> None:
             pl.GPUEngine(
                 executor="streaming",
                 executor_options={option: object()},
+            )
+        )
+
+
+def test_two_step_shuffle_group_bytes_negative_raises() -> None:
+    with pytest.raises(
+        ValueError, match="two_step_shuffle_group_bytes must be non-negative"
+    ):
+        ConfigOptions.from_polars_engine(
+            pl.GPUEngine(
+                executor="streaming",
+                executor_options={"two_step_shuffle_group_bytes": -1},
             )
         )
 

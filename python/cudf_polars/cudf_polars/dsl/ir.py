@@ -159,6 +159,13 @@ class IRExecutionContext:
     statistics
         The RapidsMPF statistics of the rank, which record the IR nodes
         evaluated on the CPU.
+    two_step_shuffle
+        Whether multi-rank hash shuffles exchange one piece per destination
+        rank and partition on the receiving rank.
+    two_step_shuffle_group_bytes
+        Unpack cost in bytes of the received data a two-step shuffle
+        partitions at a time, or ``0`` to derive it from the local partition
+        count and device memory.
     """
 
     py_executor: concurrent.futures.ThreadPoolExecutor | None = field(default=None)
@@ -169,6 +176,8 @@ class IRExecutionContext:
     tracer: ActorTracer | None = None
     rank_local_cpu_compute: RankLocalCPUComputeMode = RankLocalCPUComputeMode.NEVER
     statistics: Statistics | None = None
+    two_step_shuffle: bool = False
+    two_step_shuffle_group_bytes: int = 0
 
     async def to_thread[**P, T](
         self, func: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs

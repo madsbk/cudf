@@ -26,6 +26,7 @@ from cudf_streaming.table_chunk import (
 )
 from rapidsmpf.communicator.single import new_communicator as single_comm
 from rapidsmpf.config import Options, get_environment_variables
+from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.memory_reservation import opaque_memory_usage
 from rapidsmpf.shuffler import PartitionAssignment
 from rapidsmpf.streaming.coll.shuffler import ShufflerAsync
@@ -54,11 +55,12 @@ from cudf_polars.streaming.shuffle import Shuffle
 from cudf_polars.utils.cuda_stream import stream_ordered_after
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from types import TracebackType
 
     from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
+    from rapidsmpf.memory.buffer_resource import BufferResource
     from rapidsmpf.memory.packed_data import PackedData
     from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.channel import Channel
@@ -621,13 +623,591 @@ def _ensure_pointwise_keys(keys: tuple[NamedExpr, ...]) -> None:
 def _evaluate_key_table(
     chunk: AvailableTableChunk, keys: tuple[NamedExpr, ...], schema: Schema
 ) -> plc.Table:
+    return _evaluate_keys(chunk.table_view(), chunk.stream, keys, schema)
+
+
+def _evaluate_keys(
+    table: plc.Table, stream: Stream, keys: tuple[NamedExpr, ...], schema: Schema
+) -> plc.Table:
     df = DataFrame.from_table(
-        chunk.table_view(),
+        table,
         list(schema.keys()),
         list(schema.values()),
-        chunk.stream,
+        stream,
     )
     return plc.Table([key.evaluate(df).obj for key in keys])
+
+
+# Target size of a stored piece of a two-step shuffle, and the share of the
+# device memory limit one receive-side group may use.
+_TWO_STEP_PIECE_BYTES = 128 * 2**20
+_TWO_STEP_DEVICE_SHARE = 8
+# The first receive-side group is at most this size, which stays under the
+# ``size_type`` row limit for any row of at least one byte. Its bytes per row
+# then cap later groups at ``_TWO_STEP_MAX_GROUP_ROWS`` rows.
+_TWO_STEP_FIRST_GROUP_BYTES = 2**30
+_TWO_STEP_MAX_GROUP_ROWS = 2**30
+
+
+def _two_step_group_bytes(
+    br: BufferResource, local_partition_count: int, override: int
+) -> int:
+    """Return the unpack cost of the received pieces one receive-side pass partitions."""
+    if override > 0:
+        return override
+    by_output = max(1, local_partition_count) * _TWO_STEP_PIECE_BYTES
+    limit = br.memory_limit(MemoryType.DEVICE)
+    if limit <= 0:
+        return by_output
+    return max(1, min(by_output, limit // _TWO_STEP_DEVICE_SHARE))
+
+
+def _rank_major_gather_map(
+    gather_map: plc.Column,
+    offsets: list[int],
+    nranks: int,
+    stream: Stream,
+    mr: Any,
+) -> tuple[plc.Column, list[int]]:
+    """
+    Reorder a gather map grouped by partition so it is grouped by owning rank.
+
+    Partition ``pid`` is owned by rank ``pid % nranks``. The segments of each
+    rank's partitions are made adjacent, in increasing partition order.
+
+    Parameters
+    ----------
+    gather_map
+        Row indices grouped by partition, as returned by
+        ``hash_partition_indices``.
+    offsets
+        The ``num_partitions + 1`` partition offsets into ``gather_map``.
+    nranks
+        The number of ranks.
+    stream
+        CUDA stream for the reorder.
+    mr
+        Device memory resource for the reordered map.
+
+    Returns
+    -------
+    The reordered gather map and the ``nranks + 1`` rank offsets into it.
+    """
+    num_partitions = len(offsets) - 1
+    bounds: list[int] = []
+    rank_offsets = [0]
+    for rank in range(nranks):
+        nrows = 0
+        for pid in range(rank, num_partitions, nranks):
+            start, stop = offsets[pid], offsets[pid + 1]
+            if stop > start:
+                bounds.extend((start, stop))
+                nrows += stop - start
+        rank_offsets.append(rank_offsets[-1] + nrows)
+    if len(bounds) <= 2:
+        # Zero or one non-empty partition, already in place.
+        return gather_map, rank_offsets
+    segments = plc.copying.slice(gather_map, bounds, stream=stream)
+    return plc.concatenate.concatenate(segments, stream=stream, mr=mr), rank_offsets
+
+
+class TwoStepHashShuffle:
+    """
+    Hash shuffle that exchanges one piece per destination rank.
+
+    Has the same output as a :class:`ShuffleManager` hash shuffle with
+    ``ROUND_ROBIN`` partition assignment: the same rows in the same partition
+    IDs on the same ranks. Each insert is split into one piece per destination
+    rank and exchanged through a shuffler with ``nranks`` partitions. When
+    insertion finishes, the receiving rank concatenates the received pieces in
+    groups, hash partitions each group into ``num_partitions`` and stores the
+    pieces in a local single-rank shuffler, from which the partitions are
+    extracted.
+
+    Use as an async context manager, which releases both shufflers on exit.
+
+    Parameters
+    ----------
+    context
+        The streaming context.
+    comm
+        The communicator. Must have more than one rank.
+    num_partitions
+        The number of partitions to shuffle into.
+    collective_id
+        The collective ID.
+    columns_to_hash
+        Indices of the columns to hash, or ``None`` to hash ``keys``.
+    keys
+        The pointwise expressions to hash when ``columns_to_hash`` is ``None``.
+    schema
+        The schema of the inserted chunks, used to evaluate ``keys``.
+    get_cuda_stream
+        Returns the CUDA stream for the receive-side partitioning.
+    group_bytes
+        Unpack cost (see ``unpack_and_concat_cost``) of the received pieces
+        partitioned at a time, or ``0`` to derive it from the local partition
+        count and the device memory limit. Groups are also kept under
+        ``2**30`` rows.
+    reservation_context
+        The reservation context for device memory reservations.
+    """
+
+    class Inserter:
+        """
+        Context manager for the insert phase of a two-step shuffle.
+
+        Obtained via :meth:`TwoStepHashShuffle.inserting`. On exit, it
+        finishes the exchange and partitions the received data on this rank.
+
+        :meth:`insert_hash` and :meth:`insert_hash_keys` release the chunk
+        they are given, so it must not be used afterwards. The hash keys
+        they are given must be the ones the shuffle was created with.
+
+        Parameters
+        ----------
+        manager
+            The shuffle to insert into.
+        """
+
+        def __init__(self, manager: TwoStepHashShuffle):
+            self._manager = manager
+
+        async def insert_hash(
+            self, chunk: AvailableTableChunk, columns_to_hash: tuple[int, ...]
+        ) -> None:
+            """
+            Partition chunk by hash of columns and insert.
+
+            Parameters
+            ----------
+            chunk
+                The chunk to partition. Must be available in device memory.
+                Released by this call.
+            columns_to_hash
+                Indices of the columns of ``chunk`` to hash. Must equal the
+                shuffle's ``columns_to_hash``.
+            """
+            assert tuple(columns_to_hash) == self._manager._columns_to_hash
+            await self._manager._insert(chunk)
+
+        async def insert_hash_keys(
+            self,
+            chunk: AvailableTableChunk,
+            keys: tuple[NamedExpr, ...],
+            schema: Schema,
+        ) -> None:
+            """
+            Partition chunk by hash of ``keys`` evaluated over it, and insert.
+
+            Parameters
+            ----------
+            chunk
+                The chunk to partition. Must be available in device memory.
+                Released by this call.
+            keys
+                The expressions to hash. Must equal the shuffle's ``keys``.
+            schema
+                The schema of ``chunk``.
+            """
+            assert self._manager._columns_to_hash is None
+            assert keys == self._manager._keys
+            await self._manager._insert(chunk)
+
+        async def __aenter__(self) -> TwoStepHashShuffle.Inserter:
+            """Enter the context manager."""
+            return self
+
+        async def __aexit__(
+            self, exc_type: type[BaseException] | None, *args: object
+        ) -> None:
+            """
+            Exit the context manager, finishing the exchange.
+
+            Without an exception, the received data is then partitioned into
+            the local shuffler.
+            """
+            await self._manager._global.shuffler.insert_finished()
+            if exc_type is None:
+                await self._manager._partition_received()
+
+    def __init__(
+        self,
+        context: Context,
+        comm: Communicator,
+        num_partitions: int,
+        collective_id: int,
+        *,
+        columns_to_hash: tuple[int, ...] | None,
+        keys: tuple[NamedExpr, ...] = (),
+        schema: Schema | None = None,
+        get_cuda_stream: Callable[[], Stream],
+        group_bytes: int = 0,
+        reservation_context: ReservationContext | None,
+    ):
+        if comm.nranks < 2:
+            raise ValueError("TwoStepHashShuffle requires more than one rank")
+        if columns_to_hash is None and (not keys or schema is None):
+            raise ValueError("Hashing expressions requires keys and schema")
+        self.context = context
+        self.comm = comm
+        self.num_partitions = num_partitions
+        self.collective_id = collective_id
+        self.reservation_context = reservation_context
+        self._columns_to_hash = (
+            None if columns_to_hash is None else tuple(columns_to_hash)
+        )
+        self._keys = keys
+        self._schema = schema
+        self._get_cuda_stream = get_cuda_stream
+        self._br = context.br()
+        self._owned = list(range(comm.rank, num_partitions, comm.nranks))
+        self._group_bytes = _two_step_group_bytes(
+            self._br, len(self._owned), group_bytes
+        )
+        self._group_limit = self._group_bytes
+        self._min_bytes_per_row = 2**63
+        # Partition ``r`` of the global shuffler is the piece for rank ``r``.
+        self._global = ShuffleManager(
+            context,
+            comm,
+            comm.nranks,
+            collective_id,
+            reservation_context=reservation_context,
+        )
+        options = Options(get_environment_variables())
+        local_comm = single_comm(options, comm.progress_thread)
+        local_ctx = Context(local_comm.logger, self._br, options)
+        self._local = ShuffleManager(
+            local_ctx,
+            local_comm,
+            num_partitions,
+            collective_id,
+            reservation_context=reservation_context,
+        )
+
+    async def __aenter__(self) -> TwoStepHashShuffle:
+        """Enter the context manager."""
+        await self._global.__aenter__()
+        try:
+            await self._local.__aenter__()
+        except BaseException as e:
+            await self._global.__aexit__(type(e), e, e.__traceback__)
+            raise
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        """Exit the context manager, releasing both shufflers."""
+        try:
+            await self._local.__aexit__(exc_type, exc, tb)
+        finally:
+            await self._global.__aexit__(exc_type, exc, tb)
+
+    def inserting(self) -> TwoStepHashShuffle.Inserter:
+        """Return a context manager for the insert phase."""
+        return TwoStepHashShuffle.Inserter(self)
+
+    def local_partitions(self) -> list[int]:
+        """Get the partition IDs this rank owns, as with ``ROUND_ROBIN``."""
+        return list(self._owned)
+
+    async def extract_chunk(self, partition_id: int, stream: Stream) -> plc.Table:
+        """
+        Extract a partition this rank owns.
+
+        Parameters
+        ----------
+        partition_id
+            The partition ID to extract.
+        stream
+            The stream to use for chunk extraction.
+
+        Returns
+        -------
+        The extracted table.
+        """
+        return await self._local.extract_chunk(partition_id, stream)
+
+    def _key_table(self, table: plc.Table, stream: Stream) -> plc.Table:
+        if self._columns_to_hash is not None:
+            columns = table.columns()
+            return plc.Table([columns[i] for i in self._columns_to_hash])
+        assert self._schema is not None
+        return _evaluate_keys(table, stream, self._keys, self._schema)
+
+    async def _insert(self, chunk: AvailableTableChunk) -> None:
+        """Split chunk into one piece per destination rank and insert it."""
+        stream = chunk.stream
+        nranks = self.comm.nranks
+        chunk_nbytes = py_split_and_pack_cost(chunk.table_view(), stream, self._br)
+        # The key table (for expressions) and the reordered table each
+        # allocate about the chunk's packed size. The gather map and its
+        # rank-ordered copy, 8 bytes per row while both are alive, are not
+        # reserved, like the scratch of ``hash_partition``.
+        expression_keys = self._columns_to_hash is None
+        reservation = await reserve_memory(
+            self.context,
+            (2 if expression_keys else 1) * chunk_nbytes,
+            # The chunk's data moves into the reordered table and the key
+            # table is freed.
+            net_memory_delta=0,
+            reservation_context=self.reservation_context,
+        )
+        with opaque_memory_usage(reservation):
+            key_table = self._key_table(chunk.table_view(), stream)
+            gather_map, offsets = plc.partitioning.hash_partition_indices(
+                key_table,
+                self.num_partitions,
+                plc.partitioning.PartitionOrder.UNSTABLE,
+                stream=stream,
+                mr=self._br.device_mr,
+            )
+            del key_table
+            gather_map, rank_offsets = _rank_major_gather_map(
+                gather_map, offsets, nranks, stream, self._br.device_mr
+            )
+            reordered = plc.copying.gather(
+                chunk.table_view(),
+                gather_map,
+                plc.copying.OutOfBoundsPolicy.DONT_CHECK,
+                stream=stream,
+                mr=self._br.device_mr,
+            )
+            del gather_map
+        chunk.release()
+        reservation = await reserve_memory(
+            self.context,
+            py_split_and_pack_cost(reordered, stream, self._br),
+            # The reordered table moves into shuffler-owned packed buffers.
+            net_memory_delta=0,
+            reservation_context=self.reservation_context,
+        )
+        self._global.shuffler.insert(
+            py_split_and_pack(
+                table=reordered,
+                splits=rank_offsets[1:-1],
+                stream=stream,
+                br=self._br,
+                reservation=reservation,
+            )
+        )
+
+    def _iter_groups(self, pieces: list[PackedData]) -> Iterator[list[PackedData]]:
+        """
+        Group received pieces, in order, by their unpack cost.
+
+        A group is at most ``self._group_limit``, which is read for each piece
+        so the caller can lower it between groups. A piece above the limit is
+        a group of its own.
+        """
+        group: list[PackedData] = []
+        group_nbytes = 0
+        for piece in pieces:
+            nbytes = py_unpack_and_concat_cost([piece])
+            if group and group_nbytes + nbytes > self._group_limit:
+                yield group
+                group, group_nbytes = [], 0
+            group.append(piece)
+            group_nbytes += nbytes
+        if group:
+            yield group
+
+    def _limit_group_rows(self, nbytes: int, nrows: int) -> None:
+        """Lower the group limit so a group of rows this wide stays under the row cap."""
+        if nrows == 0:
+            return
+        bytes_per_row = max(1, nbytes // nrows)
+        self._min_bytes_per_row = min(self._min_bytes_per_row, bytes_per_row)
+        self._group_limit = max(
+            1,
+            min(
+                self._group_bytes,
+                self._min_bytes_per_row * _TWO_STEP_MAX_GROUP_ROWS,
+            ),
+        )
+
+    async def _partition_received(self) -> None:
+        """Partition the received pieces into the local shuffler."""
+        pieces = self._global.extract_pieces(self.comm.rank)
+        # Until a group shows the bytes per row, groups stay small enough to
+        # be under the row limit whatever the row width.
+        self._group_limit = min(self._group_bytes, _TWO_STEP_FIRST_GROUP_BYTES)
+        filled: set[int] = set()
+        empty_template: plc.Table | None = None
+        stream = self._get_cuda_stream()
+        async with self._local.inserting():
+            for group in self._iter_groups(pieces):
+                nonempty, template = await self._insert_group(
+                    group, stream, need_template=empty_template is None
+                )
+                filled.update(nonempty)
+                if template is not None:
+                    empty_template = template
+            # Every owned partition gets at least one piece, so an empty
+            # partition is extracted with its schema, as in a one-step shuffle.
+            missing = [pid for pid in self._owned if pid not in filled]
+            if missing and empty_template is not None:
+                empty = py_split_and_pack(
+                    table=empty_template,
+                    splits=[0] * (len(missing) - 1),
+                    stream=stream,
+                    br=self._br,
+                )
+                self._local.shuffler.insert(
+                    {pid: empty[i] for i, pid in enumerate(missing)}
+                )
+
+    async def _insert_group(
+        self, group: list[PackedData], stream: Stream, *, need_template: bool
+    ) -> tuple[list[int], plc.Table | None]:
+        """
+        Hash partition a group of received pieces into the local shuffler.
+
+        Parameters
+        ----------
+        group
+            The received pieces. They are consumed.
+        stream
+            CUDA stream for the unpack, the partitioning and the pack.
+        need_template
+            Whether to return an empty table with the schema of the pieces.
+
+        Returns
+        -------
+        The partition IDs that got rows, and the empty table if requested
+        and the pieces have columns.
+        """
+        reservation = await reserve_memory(
+            self.context,
+            py_unpack_and_concat_cost(group),
+            # Representation change: the packed input is consumed as the
+            # unpacked table is produced, at roughly the same size.
+            net_memory_delta=0,
+            reservation_context=self.reservation_context,
+        )
+        table = py_unpack_and_concat(
+            group, stream=stream, br=self._br, reservation=reservation
+        )
+        template = (
+            plc.copying.empty_like(table)
+            if need_template and table.num_columns() > 0
+            else None
+        )
+        if table.num_rows() == 0:
+            return [], template
+        nbytes = py_split_and_pack_cost(table, stream, self._br)
+        self._limit_group_rows(nbytes, table.num_rows())
+        reservation = await reserve_memory(
+            self.context,
+            (2 if self._columns_to_hash is None else 1) * nbytes,
+            # The table's data moves into the partitioned table and the key
+            # table is freed.
+            net_memory_delta=0,
+            reservation_context=self.reservation_context,
+        )
+        with opaque_memory_usage(reservation):
+            key_table = self._key_table(table, stream)
+            partitioned, offsets = plc.partitioning.hash_partition(
+                table,
+                key_table,
+                self.num_partitions,
+                stream=stream,
+                mr=self._br.device_mr,
+            )
+            del key_table, table
+        nonempty = [
+            pid for pid in range(self.num_partitions) if offsets[pid + 1] > offsets[pid]
+        ]
+        nranks = self.comm.nranks
+        if any(pid % nranks != self.comm.rank for pid in nonempty):
+            raise RuntimeError(
+                "Two-step shuffle received rows of a partition this rank does not own"
+            )
+        reservation = await reserve_memory(
+            self.context,
+            py_split_and_pack_cost(partitioned, stream, self._br),
+            # The partitioned table moves into shuffler-owned packed buffers.
+            net_memory_delta=0,
+            reservation_context=self.reservation_context,
+        )
+        # Split only at the non-empty partitions, so no empty pieces are packed.
+        packed = py_split_and_pack(
+            table=partitioned,
+            splits=[offsets[pid] for pid in nonempty[1:]],
+            stream=stream,
+            br=self._br,
+            reservation=reservation,
+        )
+        del partitioned
+        self._local.shuffler.insert({pid: packed[i] for i, pid in enumerate(nonempty)})
+        return nonempty, template
+
+
+def make_hash_shuffle(
+    context: Context,
+    comm: Communicator,
+    num_partitions: int,
+    collective_id: int,
+    *,
+    ir_context: IRExecutionContext,
+    columns_to_hash: tuple[int, ...] | None,
+    keys: tuple[NamedExpr, ...] = (),
+    schema: Schema | None = None,
+    reservation_context: ReservationContext | None,
+) -> ShuffleManager | TwoStepHashShuffle:
+    """
+    Return the shuffle for a hash shuffle with ``ROUND_ROBIN`` assignment.
+
+    A :class:`TwoStepHashShuffle` when ``ir_context.two_step_shuffle`` is set
+    and ``comm`` has more than one rank, otherwise a :class:`ShuffleManager`.
+    Both are inserted into with ``insert_hash`` or ``insert_hash_keys``.
+
+    Parameters
+    ----------
+    context
+        The streaming context.
+    comm
+        The communicator.
+    num_partitions
+        The number of partitions to shuffle into.
+    collective_id
+        The collective ID.
+    ir_context
+        The IR execution context.
+    columns_to_hash
+        Indices of the columns to hash, or ``None`` to hash ``keys``.
+    keys
+        The pointwise expressions to hash when ``columns_to_hash`` is ``None``.
+    schema
+        The schema of the inserted chunks, used to evaluate ``keys``.
+    reservation_context
+        The reservation context for device memory reservations.
+    """
+    if ir_context.two_step_shuffle and comm.nranks > 1:
+        return TwoStepHashShuffle(
+            context,
+            comm,
+            num_partitions,
+            collective_id,
+            columns_to_hash=columns_to_hash,
+            keys=keys,
+            schema=schema,
+            get_cuda_stream=ir_context.get_cuda_stream,
+            group_bytes=ir_context.two_step_shuffle_group_bytes,
+            reservation_context=reservation_context,
+        )
+    return ShuffleManager(
+        context,
+        comm,
+        num_partitions,
+        collective_id,
+        reservation_context=reservation_context,
+    )
 
 
 async def _global_shuffle(
@@ -699,11 +1279,15 @@ async def _global_shuffle(
     # Other ranks still participate in the shuffle protocol.
     skip_insert = metadata_in.duplicated and comm.rank != 0
 
-    async with ShuffleManager(
+    async with make_hash_shuffle(
         context,
         comm,
         num_partitions,
         collective_id,
+        ir_context=ir_context,
+        columns_to_hash=columns_to_hash,
+        keys=keys_to_hash,
+        schema=input_schema,
         reservation_context=ir_context.maybe_reservation_context(
             ReservationSite.GLOBAL_SHUFFLE
         ),
